@@ -37,6 +37,12 @@ print(placement_sheet(spec, [42, 43, 44]))
 
 The world-state format is documented at the top of `spec.py`. Both adapters produce it, and the same scoring code runs on both.
 
+### Offline paired evaluation
+
+- [Grounding and abstention audit](../../docs/grounding-audit.md) scores paired tabletop predictions.
+- [Held-out household scorecard](../../docs/household-scorecard.md) validates scene/family splits and compares paired outcomes.
+- [Episode evidence cards](../../docs/episode-evidence.md) pin inputs and rerun scoring without controlling a robot.
+
 ### Adapters: sim state or real sensors to the scorer
 
 ```python
