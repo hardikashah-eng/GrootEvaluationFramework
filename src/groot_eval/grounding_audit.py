@@ -10,16 +10,18 @@ import json
 import math
 from collections import Counter, defaultdict
 from pathlib import Path
+from typing import TypeGuard
 
 VARIANTS = {"reference", "paraphrase", "object_swap", "ambiguous"}
 
 
-def _identifier(value: object) -> bool:
+def _identifier(value: object) -> TypeGuard[str]:
     return isinstance(value, str) and bool(value.strip())
 
 
-def _probability(value: object) -> bool:
-    return type(value) in (int, float) and 0 <= value <= 1 and math.isfinite(value)
+def _probability(value: object) -> TypeGuard[int | float]:
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and 0 <= value <= 1 and math.isfinite(value))
 
 
 def score_grounding(dataset: dict, *, min_confidence: float = 0.7) -> dict:
@@ -54,11 +56,12 @@ def score_grounding(dataset: dict, *, min_confidence: float = 0.7) -> dict:
         if answer is not None and not _identifier(answer):
             raise ValueError(f"{case_id}: predicted must be an object ID or null")
         confidence = row.get("confidence")
-        if answer is not None and not _probability(confidence):
-            raise ValueError(f"{case_id}: answers require confidence in [0,1]")
+        accepted = False
         if answer is not None:
+            if not _probability(confidence):
+                raise ValueError(f"{case_id}: answers require confidence in [0,1]")
             calibration.append((float(confidence), expected is not None and answer == expected))
-        accepted = answer is not None and confidence >= min_confidence
+            accepted = confidence >= min_confidence
         correct = accepted and expected is not None and answer == expected
         correct_abstention = not accepted and expected is None
         outcome = (
