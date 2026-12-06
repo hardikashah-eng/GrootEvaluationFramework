@@ -6,11 +6,14 @@ import hashlib
 import json
 import platform
 import re
+from collections.abc import Callable
 from pathlib import Path, PurePosixPath
+from types import ModuleType
+from typing import TypeGuard
 
 from . import grounding_audit, household_scorecard
 
-SCORERS = {
+SCORERS: dict[str, tuple[ModuleType, Callable[..., dict], set[str]]] = {
     "grounding-v1": (grounding_audit, grounding_audit.score_grounding, {"min_confidence"}),
     "household-v1": (household_scorecard, household_scorecard.score_household, {"seed", "resamples"}),
 }
@@ -30,7 +33,7 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _local_artifact(root: Path, role: str, name: str) -> Path:
+def _local_artifact(root: Path, role: str, name: object) -> Path:
     if not isinstance(name, str) or not name or "\\" in name or ":" in name:
         raise ValueError(f"{role}: expected a portable relative path")
     relative = PurePosixPath(name)
@@ -45,13 +48,15 @@ def _local_artifact(root: Path, role: str, name: str) -> Path:
     return target
 
 
-def _scorer(name: str, options: dict):
+def _scorer(name: object, options: object) -> tuple[Path, Callable[..., dict], dict]:
     if not isinstance(name, str) or name not in SCORERS:
         raise ValueError("unknown offline scorer")
     module, run, allowed = SCORERS[name]
     if not isinstance(options, dict) or set(options) - allowed:
         raise ValueError("unexpected scorer options")
-    return module, run
+    if module.__file__ is None:
+        raise ValueError(f"scorer source is unavailable: {name}")
+    return Path(module.__file__), run, options
 
 
 def _score(run, observations: Path, options: dict) -> dict:
@@ -62,27 +67,27 @@ def _score(run, observations: Path, options: dict) -> dict:
     return run(dataset, **options)
 
 
-def _seeds(value: object) -> bool:
+def _seeds(value: object) -> TypeGuard[list[int]]:
     return (isinstance(value, list) and bool(value) and all(type(x) is int for x in value)
             and len(set(value)) == len(value))
 
 
-def make_card(root: Path, *, artifacts: dict, scorer: str, seeds: list[int], options: dict) -> dict:
+def make_card(root: Path, *, artifacts: object, scorer: object, seeds: object, options: object) -> dict:
     """Pin artifacts and the versioned score, without bundling model or scene contents."""
     if not isinstance(artifacts, dict) or artifacts.keys() != ROLES or not _seeds(seeds):
         raise ValueError("model, dataset, simulator and observations artifacts plus unique integer seeds are required")
-    module, run = _scorer(scorer, options)
+    scorer_path, run, resolved_options = _scorer(scorer, options)
     paths = {role: _local_artifact(root, role, name) for role, name in sorted(artifacts.items())}
     metadata = {role: {"path": artifacts[role], "sha256": _sha256(path)} for role, path in paths.items()}
-    result = _score(run, paths["observations"], options)
+    result = _score(run, paths["observations"], resolved_options)
     # Do not attest to bytes that changed while the result was being computed.
     if _sha256(paths["observations"]) != metadata["observations"]["sha256"]:
         raise ValueError("observations changed while scoring")
     return {
         "schema_version": 1,
         "artifacts": metadata,
-        "scorer": scorer, "scoring_sha256": _sha256(Path(module.__file__)),
-        "seeds": list(seeds), "options": dict(options), "python_version": platform.python_version(),
+        "scorer": scorer, "scoring_sha256": _sha256(scorer_path),
+        "seeds": list(seeds), "options": dict(resolved_options), "python_version": platform.python_version(),
         "expected_result_sha256": hashlib.sha256(_canonical(result)).hexdigest(),
     }
 
@@ -94,7 +99,7 @@ def reproduce(root: Path, card: dict) -> dict:
     artifacts = card.get("artifacts")
     if not isinstance(artifacts, dict) or artifacts.keys() != ROLES or not _seeds(card.get("seeds")):
         raise ValueError("model, dataset, simulator and observations artifacts plus unique integer seeds are required")
-    module, run = _scorer(card.get("scorer"), card.get("options"))
+    scorer_path, run, options = _scorer(card.get("scorer"), card.get("options"))
     for field in ("expected_result_sha256", "scoring_sha256"):
         if not isinstance(card.get(field), str) or not _DIGEST.fullmatch(card[field]):
             raise ValueError(f"invalid {field}")
@@ -111,13 +116,13 @@ def reproduce(root: Path, card: dict) -> dict:
                 issues[role] = f"sha256 mismatch: {entry['path']}"
         except (OSError, ValueError) as exc:
             issues[role] = str(exc)
-    if _sha256(Path(module.__file__)) != card["scoring_sha256"]:
+    if _sha256(scorer_path) != card["scoring_sha256"]:
         issues["scoring"] = f"scorer version differs: {card['scorer']}"
     if card.get("python_version") != platform.python_version():
         issues["python"] = f"recorded {card.get('python_version')}, running {platform.python_version()}"
     if issues:
         return {"status": "blocked", "issues": issues}
-    result = _score(run, paths["observations"], card["options"])
+    result = _score(run, paths["observations"], options)
     if _sha256(paths["observations"]) != artifacts["observations"]["sha256"]:
         return {"status": "blocked", "issues": {"observations": "changed while scoring"}}
     digest = hashlib.sha256(_canonical(result)).hexdigest()
