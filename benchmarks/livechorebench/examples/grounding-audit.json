@@ -1,0 +1,12 @@
+{
+  "cases": [
+    {"id":"c1","pair":"cups","variant":"reference","visible_objects":["blue","green"],"expected":"blue","predicted":"blue","confidence":0.92},
+    {"id":"c2","pair":"cups","variant":"paraphrase","visible_objects":["blue","green"],"expected":"blue","predicted":"blue","confidence":0.91},
+    {"id":"c3","pair":"cups","variant":"object_swap","visible_objects":["blue","green"],"expected":"green","predicted":"green","confidence":0.88},
+    {"id":"c4","pair":"cups","variant":"ambiguous","visible_objects":["blue","green"],"expected":null,"predicted":null},
+    {"id":"b1","pair":"bowls","variant":"reference","visible_objects":["red","white"],"expected":"red","predicted":"red","confidence":0.89},
+    {"id":"b2","pair":"bowls","variant":"paraphrase","visible_objects":["red","white"],"expected":"red","predicted":"red","confidence":0.4},
+    {"id":"b3","pair":"bowls","variant":"object_swap","visible_objects":["red","white"],"expected":"white","predicted":"red","confidence":0.84},
+    {"id":"b4","pair":"bowls","variant":"ambiguous","visible_objects":["red","white"],"expected":null,"predicted":"white","confidence":0.82}
+  ]
+}
