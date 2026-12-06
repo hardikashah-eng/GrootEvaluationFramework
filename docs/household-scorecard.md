@@ -12,5 +12,7 @@ fails if either namespace overlaps between calibration and holdout, even if the 
 
 Only held-out rows contribute to the reported rates and paired delta. The percentile bootstrap
 resamples entire connected scene/family clusters with replacement, preserving pairs inside each
-cluster. A single independent cluster produces no interval. The bundled synthetic fixture is for
-mechanical validation only; two clusters do not establish a useful production confidence interval.
+cluster. Below 20 independent clusters the scorecard reports point estimates only, with
+`interval_status: insufficient_independent_clusters`. This is a conservative reporting floor, not
+a guarantee of nominal coverage: inspect cluster balance and how representative the holdout is.
+The bundled two-cluster fixture exercises scoring, not estimation of uncertainty.
