@@ -1,0 +1,9 @@
+{
+  "episodes": [
+    {"id":"cal-1","scene":"kitchen-cal","object_family":"bowls","split":"calibration","baseline_pass":true,"candidate_pass":false},
+    {"id":"test-1","scene":"kitchen-a","object_family":"mugs","split":"holdout","baseline_pass":true,"candidate_pass":true},
+    {"id":"test-2","scene":"kitchen-a","object_family":"mugs","split":"holdout","baseline_pass":false,"candidate_pass":true},
+    {"id":"test-3","scene":"kitchen-b","object_family":"trays","split":"holdout","baseline_pass":false,"candidate_pass":true},
+    {"id":"test-4","scene":"kitchen-b","object_family":"trays","split":"holdout","baseline_pass":false,"candidate_pass":false}
+  ]
+}
