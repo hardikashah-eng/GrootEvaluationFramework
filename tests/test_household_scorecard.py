@@ -13,7 +13,7 @@ def episodes():
     return json.loads(INPUT.read_text())
 
 
-def test_heldout_only_and_reproducible_paired_interval():
+def test_small_holdout_reports_point_estimates_without_interval():
     data = episodes()
     result = score_household(data, resamples=200)
     assert result["calibration_pairs"] == 1
@@ -22,9 +22,30 @@ def test_heldout_only_and_reproducible_paired_interval():
     assert result["paired_delta"] == 0.5
     assert result["candidate_only_pass"] == 2
     assert result["baseline_only_pass"] == 0
-    assert result["paired_cluster_bootstrap_95"] is not None
+    assert result["paired_cluster_bootstrap_95"] is None
+    assert result["interval_status"] == "insufficient_independent_clusters"
     data["episodes"].reverse()
     assert score_household(data, resamples=200) == result
+
+
+@pytest.mark.parametrize(("clusters", "has_interval"), [(19, False), (20, True)])
+def test_interval_requires_minimum_independent_clusters(clusters, has_interval):
+    data = episodes()
+    calibration = data["episodes"][0]
+    data["episodes"] = [calibration] + [
+        {"id": f"h-{i}", "scene": f"new-scene-{i}", "object_family": f"new-family-{i}",
+         "split": "holdout", "baseline_pass": i % 3 == 0, "candidate_pass": i % 2 == 0}
+        for i in range(clusters)
+    ]
+    result = score_household(data, seed=19)
+    assert result["holdout_clusters"] == clusters
+    assert result["min_bootstrap_clusters"] == 20
+    interval = result["paired_cluster_bootstrap_95"]
+    assert (interval is not None) == has_interval
+    if interval is not None:
+        assert interval[0] < interval[1]
+    data["episodes"].reverse()
+    assert score_household(data, seed=19) == result
 
 
 @pytest.mark.parametrize("field", ["scene", "object_family"])

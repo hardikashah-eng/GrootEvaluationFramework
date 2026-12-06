@@ -17,7 +17,9 @@ SCORERS: dict[str, tuple[ModuleType, Callable[..., dict], set[str]]] = {
     "grounding-v1": (grounding_audit, grounding_audit.score_grounding, {"min_confidence"}),
     "household-v1": (household_scorecard, household_scorecard.score_household, {"seed", "resamples"}),
 }
-ROLES = {"model", "dataset", "simulator", "observations"}
+BASE_ROLES = {"model", "dataset", "observations"}
+ROLES = BASE_ROLES | {"simulator"}
+_RUNTIME_VERSION = re.compile(r"(\d+)\.(\d+)\.\d+")
 _DIGEST = re.compile(r"[a-f0-9]{64}")
 
 
@@ -72,11 +74,23 @@ def _seeds(value: object) -> TypeGuard[list[int]]:
             and len(set(value)) == len(value))
 
 
+def _artifact_roles(artifacts: object, scorer: object) -> TypeGuard[dict]:
+    required = BASE_ROLES if scorer == "grounding-v1" else ROLES
+    if not isinstance(artifacts, dict) or not required <= artifacts.keys() <= ROLES:
+        raise ValueError(f"required artifact roles: {', '.join(sorted(required))}; unknown roles are not allowed")
+    return True
+
+
+def _python_series(version: object) -> tuple[str, str] | None:
+    match = _RUNTIME_VERSION.fullmatch(version) if isinstance(version, str) else None
+    return (match[1], match[2]) if match else None
+
+
 def make_card(root: Path, *, artifacts: object, scorer: object, seeds: object, options: object) -> dict:
     """Pin artifacts and the versioned score, without bundling model or scene contents."""
-    if not isinstance(artifacts, dict) or artifacts.keys() != ROLES or not _seeds(seeds):
-        raise ValueError("model, dataset, simulator and observations artifacts plus unique integer seeds are required")
     scorer_path, run, resolved_options = _scorer(scorer, options)
+    if not _artifact_roles(artifacts, scorer) or not _seeds(seeds):
+        raise ValueError("unique integer seeds are required")
     paths = {role: _local_artifact(root, role, name) for role, name in sorted(artifacts.items())}
     metadata = {role: {"path": artifacts[role], "sha256": _sha256(path)} for role, path in paths.items()}
     result = _score(run, paths["observations"], resolved_options)
@@ -97,9 +111,9 @@ def reproduce(root: Path, card: dict) -> dict:
     if not isinstance(card, dict) or type(card.get("schema_version")) is not int or card["schema_version"] != 1:
         raise ValueError("unsupported evidence card schema")
     artifacts = card.get("artifacts")
-    if not isinstance(artifacts, dict) or artifacts.keys() != ROLES or not _seeds(card.get("seeds")):
-        raise ValueError("model, dataset, simulator and observations artifacts plus unique integer seeds are required")
     scorer_path, run, options = _scorer(card.get("scorer"), card.get("options"))
+    if not _artifact_roles(artifacts, card.get("scorer")) or not _seeds(card.get("seeds")):
+        raise ValueError("unique integer seeds are required")
     for field in ("expected_result_sha256", "scoring_sha256"):
         if not isinstance(card.get(field), str) or not _DIGEST.fullmatch(card[field]):
             raise ValueError(f"invalid {field}")
@@ -118,8 +132,13 @@ def reproduce(root: Path, card: dict) -> dict:
             issues[role] = str(exc)
     if _sha256(scorer_path) != card["scoring_sha256"]:
         issues["scoring"] = f"scorer version differs: {card['scorer']}"
-    if card.get("python_version") != platform.python_version():
-        issues["python"] = f"recorded {card.get('python_version')}, running {platform.python_version()}"
+    recorded_version = card.get("python_version")
+    running_version = platform.python_version()
+    recorded_series = _python_series(recorded_version)
+    if recorded_series is None:
+        raise ValueError("invalid python_version")
+    if recorded_series != _python_series(running_version):
+        issues["python"] = f"recorded {recorded_version}, running {running_version}; major/minor must match"
     if issues:
         return {"status": "blocked", "issues": issues}
     result = _score(run, paths["observations"], options)

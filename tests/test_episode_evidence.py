@@ -1,4 +1,5 @@
 import json
+import platform
 import shutil
 from pathlib import Path
 
@@ -62,3 +63,31 @@ def test_cli_roundtrip_and_nonzero_when_missing(tmp_path, recipe, capsys):
     (tmp_path / "simulator.json").unlink()
     assert main(["reproduce", str(card), "--root", str(tmp_path)]) == 1
     assert set(json.loads(capsys.readouterr().out)["issues"]) == {"simulator"}
+
+
+def test_grounding_needs_no_simulator_but_household_does(tmp_path, recipe):
+    del recipe["artifacts"]["simulator"]
+    (tmp_path / "simulator.json").unlink()
+    with pytest.raises(ValueError, match="simulator"):
+        make_card(tmp_path, **recipe)
+    shutil.copyfile(INPUT.with_name("grounding-audit.json"), tmp_path / "observations.json")
+    recipe.update(scorer="grounding-v1", options={})
+    card = make_card(tmp_path, **recipe)
+    assert set(card["artifacts"]) == {"model", "dataset", "observations"}
+    assert reproduce(tmp_path, card)["status"] == "reproduced"
+    (tmp_path / "simulator.json").write_text("actual simulator provenance")
+    recipe["artifacts"]["simulator"] = "simulator.json"
+    with_simulator = make_card(tmp_path, **recipe)
+    (tmp_path / "simulator.json").unlink()
+    assert "simulator" in reproduce(tmp_path, with_simulator)["issues"]
+
+
+def test_patch_release_can_differ_but_result_digest_still_matters(tmp_path, recipe):
+    card = make_card(tmp_path, **recipe)
+    major, minor, patch = platform.python_version_tuple()
+    card["python_version"] = f"{major}.{minor}.{int(patch) + 1}"
+    assert reproduce(tmp_path, card)["status"] == "reproduced"
+    assert reproduce(tmp_path, {**card, "expected_result_sha256": "a" * 64})["status"] == "result_mismatch"
+    card["python_version"] = f"{major}.{int(minor) + 1}.{patch}"
+    assert reproduce(tmp_path, card)["status"] == "blocked"
+    assert "major/minor must match" in reproduce(tmp_path, card)["issues"]["python"]
