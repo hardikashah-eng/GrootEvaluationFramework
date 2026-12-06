@@ -8,6 +8,9 @@ from collections import defaultdict
 from pathlib import Path
 
 
+MIN_BOOTSTRAP_CLUSTERS = 20
+
+
 def _percentile(sorted_values: list[float], q: float) -> float:
     offset = (len(sorted_values) - 1) * q
     i = int(offset)
@@ -72,7 +75,7 @@ def score_household(dataset: dict, *, seed: int = 0, resamples: int = 2000) -> d
         for cluster in units
     ]
     interval = None
-    if len(units) >= 2:
+    if len(units) >= MIN_BOOTSTRAP_CLUSTERS:
         rng = random.Random(seed)
         values = []
         for _ in range(resamples):
@@ -85,7 +88,8 @@ def score_household(dataset: dict, *, seed: int = 0, resamples: int = 2000) -> d
     n = len(holdout)
     return {
         "calibration_pairs": len(calibration), "holdout_pairs": n,
-        "holdout_clusters": len(units), "baseline_rate": b / n, "candidate_rate": c / n,
+        "holdout_clusters": len(units), "min_bootstrap_clusters": MIN_BOOTSTRAP_CLUSTERS,
+        "baseline_rate": b / n, "candidate_rate": c / n,
         "paired_delta": (c - b) / n, "candidate_only_pass": sum(
             r["candidate_pass"] and not r["baseline_pass"] for r in holdout),
         "baseline_only_pass": sum(r["baseline_pass"] and not r["candidate_pass"] for r in holdout),
