@@ -8,7 +8,7 @@ import pytest
 
 from livechorebench import load, score
 from livechorebench.adapters import IsaacLabAdapter, RealRoomAdapter, on_scale, tag_pose_for
-from livechorebench.world import Pose, WorldBuilder, quat_from_yaw, route_progress, tilt_deg
+from livechorebench.world import Pose, WorldBuilder, from_frame, quat_from_yaw, route_progress, tilt_deg
 
 ROOT = Path(__file__).resolve().parents[1]
 CELL = ROOT / "cells" / "example_cell.yaml"
@@ -189,3 +189,17 @@ def test_route_progress_and_lift_height_for_loco_task():
 def test_tilt_of_upright_and_sideways():
     assert tilt_deg(np.array([1.0, 0, 0, 0])) == pytest.approx(0)
     assert tilt_deg(np.asarray(tilt_quat(90))) == pytest.approx(90)
+
+
+@pytest.mark.parametrize(("face", "direction"), [("min", -1), ("max", 1)])
+@pytest.mark.parametrize(("outside_m", "included"), [(0, True), (1e-7, False)])
+def test_mug_region_faces_agree_for_sim_and_offline_sensors(face, direction, outside_m, included):
+    region = E1.scene["regions"]["rack.slots"]
+    p = (np.array(region["min"]) + np.array(region["max"])) / 2
+    p[0] = region[face][0] + direction * outside_m
+    mug = Pose.of(from_frame(p, RACK))
+    offline = RealRoomAdapter(E1, CELL).update(frame_with_mug(0.0, mug))
+    sim = IsaacLabAdapter(E1).read({"mug": entity(mug.pos), "rack": entity(RACK.pos)}, 0.0)
+    assert ("mug" in sim["regions"]["rack.slots"]) is included
+    assert score(E1, offline)["subgoals"]["in_rack"] is included
+    assert score(E1, sim) == score(E1, offline)

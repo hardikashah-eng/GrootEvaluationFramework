@@ -295,3 +295,26 @@ No current benchmark does this. It would make LiveChoreBench the reference for "
 - **Judge calibration data:** the judge and its audit are here; the human-graded episodes to audit it with are not.
 - **Twin credibility per track:** connecting the twin track to `groot-twin credibility`.
 - **Asset and SKU names:** the ones in the sample specs are placeholders.
+
+## Register and account for a household holdout
+
+Register before evaluating. A version 1 manifest is a JSON object with
+`schema_version: 1` and an `episodes` array. Each episode has a unique
+`episode_id`, a `task` and a non-negative integer `seed`; a task/seed
+pair may appear only once.
+
+```sh
+uv run python -m groot_eval.household_evidence seal plan.json > plan.sha256
+# Store the digest independently of the manifest before collecting observations.
+uv run python -m groot_eval.household_evidence account plan.json --seal plan.sha256 --results outcomes.json
+```
+
+The outcomes JSON array contains `episode_id` plus `outcome`: `pass`,
+`fail`, or `excluded`. For exclusions include `reason` of
+`missing-recording`, `invalid-recording`, or `missing-sensor-evidence`.
+Unreported episodes appear as `missing-result`, never observed failures.
+The report always shows planned, scored and excluded counts separately.
+A seal detects changed manifest contents when compared to the original digest;
+it is not a signature or a substitute for independently timestamping the digest.
+Object-center region faces are inclusive in both adapters, with a
+1-picometer allowance for coordinate arithmetic, not measurement uncertainty.

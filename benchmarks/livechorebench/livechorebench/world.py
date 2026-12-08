@@ -126,7 +126,9 @@ class WorldBuilder:
                     if name == r["frame"] or self.spec.objects.get(name, {}).get("fixed"):
                         continue
                     local = to_frame(p.pos, frame)
-                    if np.all(local >= lo) and np.all(local <= hi):
+                    # Region faces are inclusive. Tolerate only floating-point
+                    # roundoff from coordinate-frame conversion, not sensor noise.
+                    if np.all(local >= lo - 1e-12) and np.all(local <= hi + 1e-12):
                         inside.append(name)
             regions[rname] = inside
         for rname, names in (extra_regions or {}).items():  # e.g. a scale says the item is in the drawer
