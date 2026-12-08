@@ -11,4 +11,5 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - run: uv sync --python ${{ matrix.python-version }}
       - run: uv run pytest -q
+      - run: uv run pytest -q benchmarks/livechorebench
       - run: uv run python examples/run_demo.py
