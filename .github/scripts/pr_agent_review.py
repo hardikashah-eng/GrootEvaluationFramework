@@ -1,4 +1,5 @@
-"""Gate the advisory PR Agent review and publish its Markdown to a single PR conversation comment."""
+"""Gate the advisory PR Agent review and publish its Markdown to one PR comment."""
+
 import base64
 import json
 import os
@@ -14,41 +15,76 @@ REPOSITORY = "hardikashah-eng/GrootEvaluationFramework"
 BASE = "main"
 MARKER = "<!-- pr-agent-review:"
 BOT_ID = 41898282  # github-actions[bot] on github.com
-ATTACHMENTS = {".pdf", ".doc", ".docx", ".xls", ".xlsx", ".pptx", ".csv", ".zip", ".p12", ".pfx", ".pem", ".key"}
+ATTACHMENTS = {
+    ".pdf",
+    ".doc",
+    ".docx",
+    ".xls",
+    ".xlsx",
+    ".pptx",
+    ".csv",
+    ".zip",
+    ".p12",
+    ".pfx",
+    ".pem",
+    ".key",
+}
 
 MAX_DIFF_BYTES = 200_000
-# Paths whose text never goes to the model: the PR is sent to manual review before its diff is fetched.
+# Paths whose text never goes to the model: such a PR goes to manual review
+# before its diff is fetched.
 PRIVATE_DIRS = set()
 PRIVATE_PREFIXES = ()
 
-HUMAN_REVIEW = "This change includes a document, binary file, or possible credential. Please check it manually. No diff was sent to the model."
+NOT_SENT = " No diff was sent to the model."
+HUMAN_REVIEW = (
+    "This change includes a document, binary file, or possible credential."
+    " Please check it manually."
+)
 
 
 def api(endpoint, *args, payload=None, raw=False):
     command = ["gh", "api", f"repos/{REPOSITORY}/{endpoint}", *args]
     if payload is not None:
         command += ["--input", "-"]
-    response = subprocess.run(command, input=json.dumps(payload).encode() if payload is not None else None,
-                              stdout=subprocess.PIPE, check=True).stdout
+    response = subprocess.run(
+        command,
+        input=json.dumps(payload).encode() if payload is not None else None,
+        stdout=subprocess.PIPE,
+        check=True,
+    ).stdout
     return response if raw else json.loads(response)
 
 
 def records(endpoint, fields):
     """Read JSON lines across all pages without passing unneeded fields on to the reviewer."""
-    lines = api(endpoint + "?per_page=100", "--paginate", "--jq", f".[] | {fields} | @json", raw=True)
+    lines = api(
+        endpoint + "?per_page=100", "--paginate", "--jq", f".[] | {fields} | @json", raw=True
+    )
     return [json.loads(line) for line in lines.splitlines()]
 
 
 def eligible(pr, event, name):
-    if (pr["state"] != "open" or pr["draft"] or pr["base"]["ref"] != BASE
-            or pr["base"]["repo"]["full_name"] != REPOSITORY
-            or (pr["head"].get("repo") or {}).get("full_name") != REPOSITORY):
+    if (
+        pr["state"] != "open"
+        or pr["draft"]
+        or pr["base"]["ref"] != BASE
+        or pr["base"]["repo"]["full_name"] != REPOSITORY
+        or (pr["head"].get("repo") or {}).get("full_name") != REPOSITORY
+    ):
         return False
     if name == "pull_request_target":
         source = event["pull_request"]
-        return (event["action"] in ("opened", "ready_for_review") and not source["draft"]
-                and pr["head"]["sha"] == source["head"]["sha"])
-    if name == "issue_comment" and event["action"] == "created" and event["issue"].get("pull_request"):
+        return (
+            event["action"] in ("opened", "ready_for_review")
+            and not source["draft"]
+            and pr["head"]["sha"] == source["head"]["sha"]
+        )
+    if (
+        name == "issue_comment"
+        and event["action"] == "created"
+        and event["issue"].get("pull_request")
+    ):
         comment = event["comment"]
         return comment["body"].strip() == "/review" and comment["user"]["id"] == pr["user"]["id"]
     return False
@@ -57,40 +93,52 @@ def eligible(pr, event, name):
 def private_path(name):
     name = name.casefold()
     path = Path(name)
-    return (path.suffix in ATTACHMENTS or path.name == ".env" or path.name.startswith(".env.")
-            or name.startswith(PRIVATE_PREFIXES) or bool(PRIVATE_DIRS.intersection(path.parts[:-1])))
+    return (
+        path.suffix in ATTACHMENTS
+        or path.name == ".env"
+        or path.name.startswith(".env.")
+        or name.startswith(PRIVATE_PREFIXES)
+        or bool(PRIVATE_DIRS.intersection(path.parts[:-1]))
+    )
+
+
+def hold(directory, reason):
+    (directory / "review.md").write_text(reason + NOT_SENT, encoding="utf-8")
 
 
 def prepare(pr, directory):
     number = pr["number"]
     # Ask gh for paths only. Check both sides of renames before requesting a diff.
     comparison = f"compare/{pr['base']['sha']}...{pr['head']['sha']}"
-    # The compare API returns up to 300 files on its first page. An incomplete listing goes to manual review.
+    # The compare API returns up to 300 files on its first page.
+    # An incomplete listing goes to manual review.
     try:
         paths = api(comparison, "--jq", "[.files[] | [.filename, .previous_filename]] | @json")
     except subprocess.CalledProcessError:
-        (directory / "review.md").write_text("GitHub could not supply the changed paths. Please review the PR manually. No diff was sent to the model.")
+        hold(
+            directory, "GitHub could not supply the changed paths. Please review the PR manually."
+        )
         return
     if len(paths) != pr["changed_files"]:
-        (directory / "review.md").write_text("GitHub did not return every changed path. No diff was sent to the model.")
+        hold(directory, "GitHub did not return every changed path.")
         return
     if any(private_path(n) for pair in paths for n in pair if n):
-        (directory / "review.md").write_text(HUMAN_REVIEW, encoding="utf-8")
+        hold(directory, HUMAN_REVIEW)
         return
     try:
         diff = api(comparison, "-H", "Accept: application/vnd.github.diff", raw=True)
     except subprocess.CalledProcessError:
         # GitHub can refuse to render a large comparison before we can measure its bytes.
-        (directory / "review.md").write_text("GitHub could not supply the diff. Please review it manually. No diff was sent to the model.")
+        hold(directory, "GitHub could not supply the diff. Please review it manually.")
         return
     if len(diff) > MAX_DIFF_BYTES:
-        (directory / "review.md").write_text("This diff exceeds 200 KB. Please review it manually. No diff was sent to the model.")
+        hold(directory, "This diff exceeds 200 KB. Please review it manually.")
         return
     if not diff.strip():
-        (directory / "review.md").write_text("GitHub returned an empty diff. No diff was sent to the model.")
+        hold(directory, "GitHub returned an empty diff.")
         return
     if b"\nBinary files " in diff or b"\nGIT binary patch" in diff:
-        (directory / "review.md").write_text(HUMAN_REVIEW, encoding="utf-8")
+        hold(directory, HUMAN_REVIEW)
         return
     # The PR may have changed between its path listing and the diff request.
     latest = api(f"pulls/{number}")
@@ -113,12 +161,15 @@ def export_review(directory):
     # Bound the base64 job output as well as the final GitHub comment, including multibyte text.
     encoded = text.encode("utf-8")
     if len(encoded) > 60000:
-        text = encoded[:60000].decode("utf-8", errors="ignore") + "\n\n[Review truncated to fit a GitHub comment.]"
+        text = (
+            encoded[:60000].decode("utf-8", errors="ignore")
+            + "\n\n[Review truncated to fit a GitHub comment.]"
+        )
     output("markdown", base64.b64encode(text.encode()).decode("ascii"))
 
 
 class AdvisoryText(HTMLParser):
-    """Read the visible findings from PR Agent's Markdown and HTML table, without rendering its markup."""
+    """Read the visible findings from PR Agent's Markdown and HTML table, never rendering markup."""
 
     def __init__(self):
         super().__init__()
@@ -155,7 +206,7 @@ def quoted_findings(markdown):
         # Malformed generated HTML is still safe to present as literal text.
         text = markdown
     text = "".join(char for char in normalize("NFKC", text) if category(char) != "Cf")
-    # Treat Markdown underscores as delimiters and filter verdict words independently of punctuation.
+    # Treat Markdown underscores as delimiters and filter verdict words regardless of punctuation.
     text = re.sub(r"[^\W_]+", omit_verdict_word, text)
     literal = escape(text.strip(), quote=False)
     if len(literal) > 60000:
@@ -175,10 +226,12 @@ def publish(pr, markdown, run):
                 return
             prior = comment["id"]
             break
-    body = (f"{MARKER}{run[0]}.{run[1]} -->\n"
-            f"**PR Agent: Advisory, does not count as a review** · `{pr['head']['sha'][:12]}`\n\n"
-            f"{quoted_findings(markdown)}\n\n"
-            "The PR author can request a fresh review with `/review`.")
+    body = (
+        f"{MARKER}{run[0]}.{run[1]} -->\n"
+        f"**PR Agent: Advisory, does not count as a review** · `{pr['head']['sha'][:12]}`\n\n"
+        f"{quoted_findings(markdown)}\n\n"
+        "The PR author can request a fresh review with `/review`."
+    )
     if prior is None:
         api(f"issues/{number}/comments", "--method", "POST", payload={"body": body})
     else:
@@ -188,7 +241,7 @@ def publish(pr, markdown, run):
 def main(command):
     if os.environ["GITHUB_REPOSITORY"] != REPOSITORY:
         return
-    event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+    event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
     name = os.environ["GITHUB_EVENT_NAME"]
     number = event["number"] if name == "pull_request_target" else event["issue"]["number"]
     pr = api(f"pulls/{int(number)}")
@@ -202,7 +255,11 @@ def main(command):
     elif command == "publish":
         if pr["head"]["sha"] == os.environ["REVIEW_HEAD"]:
             markdown = base64.b64decode(os.environ["REVIEW_MARKDOWN"], validate=True).decode()
-            publish(pr, markdown, (int(os.environ["GITHUB_RUN_ID"]), int(os.environ["GITHUB_RUN_ATTEMPT"])))
+            publish(
+                pr,
+                markdown,
+                (int(os.environ["GITHUB_RUN_ID"]), int(os.environ["GITHUB_RUN_ATTEMPT"])),
+            )
     else:
         raise ValueError("Unknown PR Agent operation")
 
