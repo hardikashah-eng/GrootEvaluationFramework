@@ -1,0 +1,150 @@
+name: PR Agent
+
+# Advisory code review by PR Agent (MIT, github.com/The-PR-Agent/pr-agent), release 0.51.0 pinned by digest.
+# It runs when a same-repository PR into main is opened or marked ready, and when the PR author comments /review.
+# Only trusted base code runs: the PR head is never checked out or executed, and the model sees only the text diff.
+# Private paths, binaries, possible credentials and diffs over 200 KB go to manual review instead.
+# Inactive until the secret PR_AGENT_OPENAI_API_KEY is set. Its comment never counts as a review.
+
+on:
+  pull_request_target:  # zizmor: ignore[dangerous-triggers] Only trusted base code runs. The model reads a patch without a GitHub token.
+    branches: [main]
+    types: [opened, ready_for_review]
+  issue_comment:  # zizmor: ignore[dangerous-triggers] Accept only the PR author's fixed command and check the live same-repo head.
+    types: [created]
+
+permissions: {}
+
+jobs:
+  review:
+    if: >-
+      github.repository == 'hardikashah-eng/GrootEvaluationFramework' &&
+      ((github.event_name == 'pull_request_target' && !github.event.pull_request.draft &&
+        github.event.pull_request.head.repo.full_name == github.repository) ||
+       (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+        github.event.comment.body == '/review' && github.event.comment.user.id == github.event.issue.user.id))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    concurrency:
+      group: pr-agent-review-${{ github.event.number || github.event.issue.number }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      head: ${{ steps.prepare.outputs.head }}
+      markdown: ${{ steps.review.outputs.markdown }}
+    steps:
+      # For both events github.sha is a trusted base commit. Never checkout or execute the PR head.
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/scripts/pr_agent_review.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Check the PR and collect its diff
+        id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEY_CONFIGURED: ${{ secrets.PR_AGENT_OPENAI_API_KEY != '' }}
+        run: |
+          if [[ "$KEY_CONFIGURED" == "true" ]]; then
+            python3 .github/scripts/pr_agent_review.py prepare
+          else
+            echo "::notice::PR Agent is inactive until the secret PR_AGENT_OPENAI_API_KEY is configured."
+          fi
+      - name: Scan eligible text before the model call
+        id: scan
+        if: steps.prepare.outputs.head != ''
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/pr-agent"
+          [[ -f change.diff ]] || exit 0
+          curl -fsSL --retry 3 -o gitleaks.tar.gz https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf gitleaks.tar.gz gitleaks
+          status=0
+          ./gitleaks stdin --ignore-gitleaks-allow --redact=100 --no-banner --exit-code 42 < change.diff >/dev/null 2>&1 || status=$?
+          case "$status" in
+            0) mkdir -p out; echo "clean=true" >> "$GITHUB_OUTPUT" ;;
+            42) echo 'A possible credential was detected. Please check the PR manually. No diff was sent to the model.' > review.md ;;
+            *) echo "::error::The credential scan failed. No diff was sent to the model."; exit 1 ;;
+          esac
+      - name: Review the diff with OpenAI
+        if: steps.scan.outputs.clean == 'true'
+        env:
+          # Same model settings as credit-file-standard. Release 0.51.0 predates 6.2 Astra, so its limits are given explicitly.
+          OPENAI__KEY: ${{ secrets.PR_AGENT_OPENAI_API_KEY }}
+          CONFIG__MODEL: openai/gpt-6.2-astra
+          CONFIG__FALLBACK_MODELS: '["openai/gpt-6-astra"]'
+          CONFIG__REASONING_EFFORT: max
+          CONFIG__MAX_MODEL_TOKENS: '1050000'
+          CONFIG__MAX_OUTPUT_TOKENS: '128000'
+          CONFIG__CUSTOM_MODEL_MAX_TOKENS: '1050000'
+          CONFIG__ADDITIONAL_REASONING_EFFORT_MODELS: '["gpt-6.2-astra"]'
+          CONFIG__NO_TEMPERATURE_MODELS: '["gpt-6.2-astra"]'
+          CONFIG__NUM_RETRIES: '1'
+          CONFIG__AI_TIMEOUT: '1200'
+          CONFIG__RETRY_SAME_MODEL_ON_TIMEOUT: 'false'
+          PR_REVIEWER__EXTRA_INSTRUCTIONS: >-
+            Look for bugs, security problems, broken error handling, missing tests for changed behaviour, and secrets
+            reaching logs or untrusted code. Flag secrets without quoting them. Report concrete findings grounded in
+            the diff. Omit style and wording feedback. Advisory only. This is not a review. Never write review:passed
+            or approve.
+        run: |
+          # Only this Docker invocation receives the actual key.
+          exec docker run --rm --user "$UID:${GROUPS[0]}" --cap-drop=ALL --security-opt=no-new-privileges \
+            --workdir /tmp -e HOME=/tmp -e OPENAI__KEY -e CONFIG__MODEL -e CONFIG__FALLBACK_MODELS \
+            -e CONFIG__REASONING_EFFORT -e CONFIG__MAX_MODEL_TOKENS -e CONFIG__MAX_OUTPUT_TOKENS \
+            -e CONFIG__CUSTOM_MODEL_MAX_TOKENS -e CONFIG__ADDITIONAL_REASONING_EFFORT_MODELS \
+            -e CONFIG__NO_TEMPERATURE_MODELS -e CONFIG__NUM_RETRIES -e CONFIG__AI_TIMEOUT \
+            -e CONFIG__RETRY_SAME_MODEL_ON_TIMEOUT -e PR_REVIEWER__EXTRA_INSTRUCTIONS \
+            -v "$RUNNER_TEMP/pr-agent/change.diff:/input.diff:ro" -v "$RUNNER_TEMP/pr-agent/out:/out" --entrypoint python \
+            pragent/pr-agent@sha256:94c7134dc1d6addde4e3d62738d6076996e3cf0ef561fc5e15eb72d46667e2dd \
+            -m pr_agent.cli --diff-file /input.diff --output /out/review.md review >/dev/null 2>"$RUNNER_TEMP/pr-agent/model.log"
+      - name: Name the model error
+        # The log stays on the runner. Only litellm's error class names leave it: never a message, a key or the diff.
+        if: failure() && steps.scan.outputs.clean == 'true'
+        run: |
+          grep -ohE 'litellm\.[A-Za-z]+Error' "$RUNNER_TEMP/pr-agent/model.log" 2>/dev/null | sort -u | tr '\n' ' ' > "$RUNNER_TEMP/pr-agent/classes.txt" || true
+          classes=""
+          read -r classes < "$RUNNER_TEMP/pr-agent/classes.txt" || true
+          echo "::error::The PR Agent model call failed: ${classes:-no litellm error class in the log}. AuthenticationError means the key, NotFoundError the model name or access, RateLimitError the quota."
+      - name: Export the advisory findings
+        id: review
+        if: steps.prepare.outputs.head != ''
+        env:
+          SCANNED_CLEAN: ${{ steps.scan.outputs.clean }}
+        run: |
+          set -euo pipefail
+          if [[ "$SCANNED_CLEAN" == "true" ]]; then
+            test -s "$RUNNER_TEMP/pr-agent/out/review.md"
+            mv "$RUNNER_TEMP/pr-agent/out/review.md" "$RUNNER_TEMP/pr-agent/review.md"
+          fi
+          python3 .github/scripts/pr_agent_review.py export
+
+  publish:
+    needs: review
+    if: needs.review.outputs.markdown != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: write
+    concurrency:
+      group: pr-agent-comment-${{ github.event.number || github.event.issue.number }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/scripts/pr_agent_review.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Update the advisory comment if the PR is still on the reviewed revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVIEW_HEAD: ${{ needs.review.outputs.head }}
+          REVIEW_MARKDOWN: ${{ needs.review.outputs.markdown }}
+        run: python3 .github/scripts/pr_agent_review.py publish
