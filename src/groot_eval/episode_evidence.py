@@ -111,7 +111,12 @@ def reproduce(root: Path, card: dict) -> dict:
     if not isinstance(card, dict) or type(card.get("schema_version")) is not int or card["schema_version"] != 1:
         raise ValueError("unsupported evidence card schema")
     artifacts = card.get("artifacts")
-    scorer_path, run, options = _scorer(card.get("scorer"), card.get("options"))
+    scorer = card.get("scorer")
+    if not isinstance(scorer, str):
+        raise ValueError("invalid offline scorer")
+    if scorer not in SCORERS:
+        return {"status": "blocked", "issues": {"scoring": f"unsupported offline scorer: {scorer}"}}
+    scorer_path, run, options = _scorer(scorer, card.get("options"))
     if not _artifact_roles(artifacts, card.get("scorer")) or not _seeds(card.get("seeds")):
         raise ValueError("unique integer seeds are required")
     for field in ("expected_result_sha256", "scoring_sha256"):

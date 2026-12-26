@@ -91,3 +91,20 @@ def test_patch_release_can_differ_but_result_digest_still_matters(tmp_path, reci
     card["python_version"] = f"{major}.{int(minor) + 1}.{patch}"
     assert reproduce(tmp_path, card)["status"] == "blocked"
     assert "major/minor must match" in reproduce(tmp_path, card)["issues"]["python"]
+
+
+def test_unsupported_scorer_version_is_explicitly_blocked(tmp_path, recipe, monkeypatch, capsys):
+    from groot_eval import episode_evidence
+
+    card = make_card(tmp_path, **recipe)
+    card["scorer"] = "household-v99"
+
+    def never_run(*args, **kwargs):
+        pytest.fail("unsupported scorer must not run")
+
+    monkeypatch.setattr(episode_evidence, "_score", never_run)
+    path = tmp_path / "card.json"
+    path.write_text(json.dumps(card))
+    assert main(["reproduce", str(path), "--root", str(tmp_path)]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result == {"status": "blocked", "issues": {"scoring": "unsupported offline scorer: household-v99"}}

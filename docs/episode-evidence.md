@@ -36,3 +36,8 @@ version identifies the affected input without running the score. Paths cannot es
 commands. A nonzero exit also reports mismatched output. Pin actual assets where possible;
 hashing a descriptor only pins that descriptor, not assets it references. Artifact integrity
 does not establish that the labeled observations truly came from those inputs.
+
+An unrecognized scorer identifier on reproduction returns a structured
+`blocked` status and an explicit unsupported-scorer issue (exit 1);
+no other scorer is substituted or executed. Creation continues to reject unknown
+scorers as invalid recipes.
