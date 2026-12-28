@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import random
 from pathlib import Path
@@ -24,6 +25,23 @@ def _clip_rows(dataset: object) -> list[dict]:
     return clips
 
 
+REVIEW_SCHEMA_VERSION = 2
+LABEL_SCHEMA = "household-cup-placement-v1"
+LABELS = ("cup-in-tray", "cup-outside", "unobservable")
+MAP_FIELDS = ("clip_id", "reference_id", "policy_id")
+
+
+def _queue_id(seed: int, mapping: dict) -> str:
+    payload = {
+        "schema_version": REVIEW_SCHEMA_VERSION,
+        "label_schema": LABEL_SCHEMA,
+        "seed": seed,
+        "mapping": mapping,
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return "queue-" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def blind_queue(dataset: object, seed: int) -> tuple[dict, dict]:
     """Return a reviewer queue and a separate private join map (metadata only)."""
     if type(seed) is not int:
@@ -31,22 +49,56 @@ def blind_queue(dataset: object, seed: int) -> tuple[dict, dict]:
     clips = sorted(_clip_rows(dataset), key=lambda row: row["clip_id"])
     random.Random(seed).shuffle(clips)
     mapping = {
-        f"clip-{i:06d}": {key: clip[key] for key in ("clip_id", "reference_id", "policy_id")}
+        f"clip-{i:06d}": {key: clip[key] for key in MAP_FIELDS}
         for i, clip in enumerate(clips, 1)
     }
+    envelope = {
+        "schema_version": REVIEW_SCHEMA_VERSION,
+        "queue_id": _queue_id(seed, mapping),
+        "label_schema": LABEL_SCHEMA,
+    }
     return (
-        {"schema_version": 1, "clips": [{"review_id": key} for key in mapping]},
-        {"schema_version": 1, "seed": seed, "mapping": mapping},
+        {**envelope, "labels": list(LABELS), "clips": [{"review_id": key} for key in mapping]},
+        {**envelope, "seed": seed, "mapping": mapping},
     )
+
+
+def _validate_envelope(data: dict) -> None:
+    if type(data.get("schema_version")) is not int or data["schema_version"] != REVIEW_SCHEMA_VERSION:
+        raise ValueError("unsupported review schema_version")
+    if data.get("label_schema") != LABEL_SCHEMA:
+        raise ValueError("unsupported label_schema")
 
 
 def join_reviews(private_map: object, reviews: object) -> dict:
     """Restore exact reference IDs only in the coordinator's local result."""
     if not isinstance(private_map, dict) or not isinstance(private_map.get("mapping"), dict):
         raise ValueError("invalid private map")
-    mapping = private_map["mapping"]
+    _validate_envelope(private_map)
+    seed = private_map.get("seed")
+    if type(seed) is not int:
+        raise ValueError("invalid private map seed")
+    mapping: dict[str, dict[str, str]] = {}
+    clip_ids = set()
+    for rid, entry in private_map["mapping"].items():
+        if not isinstance(rid, str) or not isinstance(entry, dict) or any(
+            not isinstance(entry.get(key), str) or not entry[key].strip() for key in MAP_FIELDS
+        ):
+            raise ValueError("invalid private map entry")
+        if entry["clip_id"] in clip_ids:
+            raise ValueError("duplicate private map clip_id")
+        clip_ids.add(entry["clip_id"])
+        mapping[rid] = {key: entry[key] for key in MAP_FIELDS}
+    if set(mapping) != {f"clip-{i:06d}" for i in range(1, len(mapping) + 1)}:
+        raise ValueError("invalid private map review IDs")
+    queue_id = _queue_id(seed, mapping)
+    if private_map.get("queue_id") != queue_id:
+        raise ValueError("private map queue identity mismatch")
     if not isinstance(reviews, dict) or not isinstance(reviews.get("reviews"), list):
         raise ValueError("reviews must be a list")
+    _validate_envelope(reviews)
+    if reviews.get("queue_id") != queue_id:
+        raise ValueError("review submission queue identity mismatch")
     seen = set()
     result = []
     for row in reviews["reviews"]:
@@ -55,16 +107,14 @@ def join_reviews(private_map: object, reviews: object) -> dict:
         rid = row["review_id"]
         if rid not in mapping or rid in seen:
             raise ValueError("unknown or duplicate review_id")
-        if not isinstance(row.get("label"), str) or not row["label"].strip():
-            raise ValueError("missing label")
-        entry = mapping[rid]
-        if not isinstance(entry, dict) or any(
-            not isinstance(entry.get(field), str) for field in ("clip_id", "reference_id", "policy_id")
-        ):
-            raise ValueError("invalid private map entry")
+        if row.get("label") not in LABELS:
+            raise ValueError("unsupported label")
         seen.add(rid)
-        result.append({**entry, "review_id": rid, "label": row["label"]})
-    return {"schema_version": 1, "reviews": result, "unreviewed_count": len(mapping) - len(seen)}
+        result.append({**mapping[rid], "review_id": rid, "label": row["label"]})
+    return {
+        "schema_version": REVIEW_SCHEMA_VERSION, "queue_id": queue_id, "label_schema": LABEL_SCHEMA,
+        "reviews": result, "unreviewed_count": len(mapping) - len(seen),
+    }
 
 
 def reuse_receipt(dataset: object) -> dict:
